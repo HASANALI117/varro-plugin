@@ -53,3 +53,7 @@ dotnet build Jellyfin.Plugin.Varro/Jellyfin.Plugin.Varro.csproj -c Release
 
 Copy `Jellyfin.Plugin.Varro/bin/Release/net10.0/Jellyfin.Plugin.Varro.dll` to
 `<server data>/plugins/Varro_1.0.0.0/` and restart the server. The server package built by `varro-site` (`scripts/package-server.ps1`) includes it.
+
+## License
+
+[GPL-3.0](LICENSE).
