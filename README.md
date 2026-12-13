@@ -1,7 +1,8 @@
 # Varro Accounts (Jellyfin plugin)
 
-Sign in to a Varro server (Jellyfin 12.4) with a Varro account from the Varro website (`varro-site`).
-The Varro app (`varro-web`) shows a **Sign in with Varro** button; this plugin turns the one-time code the
+Sign in to a Varro server (Jellyfin 12.4) with a Varro account from the Varro website
+([`varro-site`](https://github.com/HASANALI117/varro-site)). The Varro app
+([`varro-web`](https://github.com/HASANALI117/varro-web)) shows a **Sign in with Varro** button; this plugin turns the one-time code the
 website hands back into a normal Jellyfin session.
 
 ## How it works
@@ -32,8 +33,7 @@ signed in with the login form (not even with an empty password). They are hidden
 tiles. Local Jellyfin users such as the first administrator keep signing in with their password.
 
 Errors: `400` bad request, `401` the website refused the code (its message is passed on) or the owner does
-not match, `403` the user is
-disabled, remote-blocked, not allowed on the device or at the session limit, `502` the website could not be
+not match, `403` the user is disabled, remote-blocked, not allowed on the device or at the session limit, `502` the website could not be
 reached.
 
 ## Settings
@@ -52,4 +52,4 @@ dotnet build Jellyfin.Plugin.Varro/Jellyfin.Plugin.Varro.csproj -c Release
 ```
 
 Copy `Jellyfin.Plugin.Varro/bin/Release/net10.0/Jellyfin.Plugin.Varro.dll` to
-`<server data>/plugins/Varro_1.0.0.0/` and restart the server.
+`<server data>/plugins/Varro_1.0.0.0/` and restart the server. The server package built by `varro-site` (`scripts/package-server.ps1`) includes it.
