@@ -3,6 +3,7 @@ using System.ComponentModel.DataAnnotations;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Security;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
@@ -37,6 +38,7 @@ public partial class VarroController : ControllerBase
     private readonly ISessionManager _sessionManager;
     private readonly IServerApplicationHost _appHost;
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly INetworkManager _networkManager;
     private readonly ILogger<VarroController> _logger;
 
     /// <summary>Initializes a new instance of the <see cref="VarroController"/> class.</summary>
@@ -44,18 +46,21 @@ public partial class VarroController : ControllerBase
     /// <param name="sessionManager">Starts the session.</param>
     /// <param name="appHost">Gives this server's Id.</param>
     /// <param name="httpClientFactory">Calls the Varro website.</param>
+    /// <param name="networkManager">Tells local from remote addresses.</param>
     /// <param name="logger">The log.</param>
     public VarroController(
         IUserManager userManager,
         ISessionManager sessionManager,
         IServerApplicationHost appHost,
         IHttpClientFactory httpClientFactory,
+        INetworkManager networkManager,
         ILogger<VarroController> logger)
     {
         _userManager = userManager;
         _sessionManager = sessionManager;
         _appHost = appHost;
         _httpClientFactory = httpClientFactory;
+        _networkManager = networkManager;
         _logger = logger;
     }
 
@@ -67,6 +72,7 @@ public partial class VarroController : ControllerBase
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status502BadGateway)]
     public async Task<ActionResult<AuthenticationResult>> SignIn([FromBody, Required] SignInRequest request)
     {
@@ -108,20 +114,40 @@ public partial class VarroController : ControllerBase
         // 3. Owner = administrator, invitees = regular users; only Sign in with Varro can sign them in
         user.AuthenticationProviderId = typeof(VarroAuthenticationProvider).FullName!;
         user.SetPermission(PermissionKind.IsAdministrator, account.Role == "owner");
-        user.SetPermission(PermissionKind.IsDisabled, false);
         await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
 
-        // 4. A session, as if they had typed a password
-        var result = await _sessionManager.AuthenticateDirect(new AuthenticationRequest
+        // 4. The checks Jellyfin's password sign-in makes, which direct sign-in skips
+        var remote = HttpContext.Connection.RemoteIpAddress;
+        if (user.HasPermission(PermissionKind.IsDisabled))
         {
-            UserId = user.Id,
-            Username = user.Username,
-            App = request.App,
-            AppVersion = request.AppVersion,
-            DeviceId = request.DeviceId,
-            DeviceName = request.DeviceName,
-            RemoteEndPoint = HttpContext.Connection.RemoteIpAddress?.ToString() ?? string.Empty,
-        }).ConfigureAwait(false);
+            return StatusCode(StatusCodes.Status403Forbidden, new { error = "Your user on this server is disabled. Ask the owner." });
+        }
+
+        if (!user.HasPermission(PermissionKind.EnableRemoteAccess) && remote is not null && !_networkManager.IsInLocalNetwork(remote))
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { error = "Your user may only sign in from the server's home network." });
+        }
+
+        // 5. A session, as if they had typed a password
+        AuthenticationResult result;
+        try
+        {
+            result = await _sessionManager.AuthenticateDirect(new AuthenticationRequest
+            {
+                UserId = user.Id,
+                Username = user.Username,
+                App = request.App,
+                AppVersion = request.AppVersion,
+                DeviceId = request.DeviceId,
+                DeviceName = request.DeviceName,
+                RemoteEndPoint = remote?.ToString() ?? string.Empty,
+            }).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is SecurityException or AuthenticationException)
+        {
+            // Device not allowed, or too many sessions
+            return StatusCode(StatusCodes.Status403Forbidden, new { error = e.Message });
+        }
 
         _logger.LogInformation("{User} signed in with Varro as {Role}", user.Username, account.Role);
         return result;
@@ -142,6 +168,9 @@ public partial class VarroController : ControllerBase
 
             // First sign-in, or an admin deleted their Jellyfin user: make one named after the account
             user = await _userManager.CreateUserAsync(FreeName(account.Name)).ConfigureAwait(false);
+            // Not on the login page's user tiles: a password would never work for them
+            user.SetPermission(PermissionKind.IsHidden, true);
+            await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
             accounts.RemoveAll(a => a.VarroUserId == account.UserId);
             accounts.Add(new AccountLink { VarroUserId = account.UserId, JellyfinUserId = user.Id });
             plugin.SaveConfiguration();
