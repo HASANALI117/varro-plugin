@@ -6,16 +6,24 @@ website hands back into a normal Jellyfin session.
 
 ## How it works
 
+Linking (once, by a Jellyfin administrator): Dashboard › Varro account shows a PIN; once it is claimed on the
+website, the app calls `POST /Varro/Owner {PinId}` (administrators only). The plugin asks the website who
+claimed that PIN, checks it was for this server, and records that account as the owner. Without this, anyone
+could link this server's public Id to their own account on the website and sign in as its administrator.
+
+Signing in:
+
 1. The app sends the browser to `SITE/authorize?server=<server Id>&state=<random>`.
 2. The website checks the account is the server's owner or someone they invited, then returns to the app
    with `?varro_code=...&varro_state=...`.
 3. The app posts the code to this plugin: `POST /Varro/SignIn {Code, App, AppVersion, DeviceId, DeviceName}`
    (no sign-in needed).
 4. The plugin redeems the code at `SITE/api/servers/<server Id>/sign-in`, which answers
-   `{userId, name, email, role}`.
+   `{userId, name, email, role, ownerId}`. If `ownerId` is not the recorded owner, it refuses (401) until an
+   administrator links the server again.
 5. It finds the Jellyfin user linked to that Varro account (by account Id, never by name), or creates one
-   named after the account (" 2", " 3"... if the name is taken). The owner is an administrator, invitees
-   are not; this is updated on every sign-in.
+   named after the account (" 2", " 3"... if the name is taken). The recorded owner is an administrator,
+   invitees are not; this is updated on every sign-in, and a new owner takes it from the old one.
 6. It refuses disabled users and users without remote access who sign in from outside the home network,
    like Jellyfin's own sign-in, then starts the session and answers exactly like `/Users/AuthenticateByName`.
 
@@ -23,7 +31,8 @@ Users the plugin creates use the `Varro` sign-in provider, which refuses every p
 signed in with the login form (not even with an empty password). They are hidden from the login page's user
 tiles. Local Jellyfin users such as the first administrator keep signing in with their password.
 
-Errors: `400` bad request, `401` the website refused the code (its message is passed on), `403` the user is
+Errors: `400` bad request, `401` the website refused the code (its message is passed on) or the owner does
+not match, `403` the user is
 disabled, remote-blocked, not allowed on the device or at the session limit, `502` the website could not be
 reached.
 
@@ -33,6 +42,7 @@ Stored in `plugins/configurations/Jellyfin.Plugin.Varro.xml`; change them with
 `POST /Plugins/6f1c2a4e9b7d4c35a0e25d8b3f7a9c10/Configuration` as an administrator.
 
 - `SiteUrl`: the Varro website, default `http://localhost:4000`.
+- `OwnerAccountId`: the Varro account an administrator linked this server to. Set by `POST /Varro/Owner`.
 - `Accounts`: which Jellyfin user belongs to which Varro account. Filled in by the plugin.
 
 ## Build and install

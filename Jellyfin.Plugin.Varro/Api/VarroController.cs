@@ -14,6 +14,7 @@ using Jellyfin.Data;
 using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.Varro.Configuration;
+using MediaBrowser.Common.Api;
 using MediaBrowser.Common.Net;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Authentication;
@@ -64,6 +65,68 @@ public partial class VarroController : ControllerBase
         _logger = logger;
     }
 
+    /// <summary>
+    /// Records the Varro account the server was just linked to, read from the website by the link PIN's Id.
+    /// The Varro app calls this from Dashboard › Varro account once the PIN is claimed.
+    /// </summary>
+    /// <param name="request">The link PIN's Id.</param>
+    /// <returns>No content once recorded.</returns>
+    [HttpPost("Owner")]
+    [Authorize(Policy = Policies.RequiresElevation)]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status502BadGateway)]
+    public async Task<ActionResult> SetOwner([FromBody, Required] OwnerRequest request)
+    {
+        var plugin = Plugin.Instance ?? throw new InvalidOperationException("The Varro plugin is not loaded");
+        PinClaim? claim;
+        try
+        {
+            using var http = Client();
+            using var res = await http.GetAsync(Site(plugin, $"/api/pins/{Uri.EscapeDataString(request.PinId)}")).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                return BadRequest(new { error = "The Varro website does not know this link code." });
+            }
+
+            claim = await res.Content.ReadFromJsonAsync<PinClaim>(JsonOptions).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            _logger.LogWarning(e, "Could not reach the Varro website at {SiteUrl}", plugin.Configuration.SiteUrl);
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = "Could not reach the Varro website. Try again." });
+        }
+
+        if (claim is null || claim.Status != "linked" || claim.ServerId != _appHost.SystemId || string.IsNullOrEmpty(claim.AccountId))
+        {
+            return BadRequest(new { error = "This link code has not linked this server." });
+        }
+
+        await AccountsLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var previous = plugin.Configuration.OwnerAccountId;
+            plugin.Configuration.OwnerAccountId = claim.AccountId;
+            plugin.SaveConfiguration();
+
+            // A new owner: the old one is no longer an administrator through Varro
+            var old = plugin.Configuration.Accounts.FirstOrDefault(a => a.VarroUserId == previous && previous != claim.AccountId);
+            var oldUser = old is null ? null : _userManager.GetUserById(old.JellyfinUserId);
+            if (oldUser is not null)
+            {
+                oldUser.SetPermission(PermissionKind.IsAdministrator, false);
+                await _userManager.UpdateUserAsync(oldUser).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            AccountsLock.Release();
+        }
+
+        _logger.LogInformation("This server is now owned by Varro account {Account}", claim.AccountId);
+        return NoContent();
+    }
+
     /// <summary>Signs in with a code from the Varro website's sign-in page.</summary>
     /// <param name="request">The code and the device signing in.</param>
     /// <returns>The same result as Jellyfin's own password sign-in.</returns>
@@ -82,9 +145,8 @@ public partial class VarroController : ControllerBase
         Account? account;
         try
         {
-            using var http = _httpClientFactory.CreateClient(NamedClient.Default);
-            http.Timeout = TimeSpan.FromSeconds(10);
-            var url = $"{plugin.Configuration.SiteUrl.TrimEnd('/')}/api/servers/{Uri.EscapeDataString(_appHost.SystemId)}/sign-in";
+            using var http = Client();
+            var url = Site(plugin, $"/api/servers/{Uri.EscapeDataString(_appHost.SystemId)}/sign-in");
             // Sent whole, with its length: some servers do not take a request body in chunks
             using var body = new StringContent(JsonSerializer.Serialize(new { code = request.Code }, JsonOptions), Encoding.UTF8, "application/json");
             using var res = await http.PostAsync(url, body).ConfigureAwait(false);
@@ -108,15 +170,24 @@ public partial class VarroController : ControllerBase
             return StatusCode(StatusCodes.Status502BadGateway, new { error = "The Varro website sent an unexpected answer." });
         }
 
-        // 2. Their Jellyfin user, found by account Id (never by name) and made on first sign-in
+        // 2. Only while the website's owner is the one an administrator of this server linked it to.
+        // The website alone is not enough: anyone can link any server Id to their own account there.
+        var owner = plugin.Configuration.OwnerAccountId;
+        if (string.IsNullOrEmpty(owner) || account.OwnerId != owner)
+        {
+            _logger.LogWarning("Refused Sign in with Varro: the website says this server belongs to {SiteOwner}, its administrator linked it to {Owner}", account.OwnerId, owner);
+            return Unauthorized(new { error = "This server's link to the Varro website has changed. An administrator of this server must link it again in Dashboard › Varro account." });
+        }
+
+        // 3. Their Jellyfin user, found by account Id (never by name) and made on first sign-in
         var user = await UserFor(plugin, account).ConfigureAwait(false);
 
-        // 3. Owner = administrator, invitees = regular users; only Sign in with Varro can sign them in
+        // 4. Owner = administrator, invitees = regular users; only Sign in with Varro can sign them in
         user.AuthenticationProviderId = typeof(VarroAuthenticationProvider).FullName!;
-        user.SetPermission(PermissionKind.IsAdministrator, account.Role == "owner");
+        user.SetPermission(PermissionKind.IsAdministrator, account.UserId == owner);
         await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
 
-        // 4. The checks Jellyfin's password sign-in makes, which direct sign-in skips
+        // 5. The checks Jellyfin's password sign-in makes, which direct sign-in skips
         var remote = HttpContext.Connection.RemoteIpAddress;
         if (user.HasPermission(PermissionKind.IsDisabled))
         {
@@ -128,7 +199,7 @@ public partial class VarroController : ControllerBase
             return StatusCode(StatusCodes.Status403Forbidden, new { error = "Your user may only sign in from the server's home network." });
         }
 
-        // 5. A session, as if they had typed a password
+        // 6. A session, as if they had typed a password
         AuthenticationResult result;
         try
         {
@@ -151,6 +222,15 @@ public partial class VarroController : ControllerBase
 
         _logger.LogInformation("{User} signed in with Varro as {Role}", user.Username, account.Role);
         return result;
+    }
+
+    private static string Site(Plugin plugin, string path) => plugin.Configuration.SiteUrl.TrimEnd('/') + path;
+
+    private HttpClient Client()
+    {
+        var http = _httpClientFactory.CreateClient(NamedClient.Default);
+        http.Timeout = TimeSpan.FromSeconds(10);
+        return http;
     }
 
     private async Task<User> UserFor(Plugin plugin, Account account)
@@ -225,7 +305,28 @@ public partial class VarroController : ControllerBase
         public string Name { get; set; } = string.Empty;
 
         public string Role { get; set; } = string.Empty;
+
+        public string OwnerId { get; set; } = string.Empty;
     }
+
+    /// <summary>A link PIN's state on the website.</summary>
+    private sealed class PinClaim
+    {
+        public string Status { get; set; } = string.Empty;
+
+        public string ServerId { get; set; } = string.Empty;
+
+        public string AccountId { get; set; } = string.Empty;
+    }
+}
+
+/// <summary>The link PIN that linked this server.</summary>
+public class OwnerRequest
+{
+    /// <summary>Gets or sets the PIN's Id on the Varro website.</summary>
+    [Required]
+    [StringLength(100)]
+    public string PinId { get; set; } = string.Empty;
 }
 
 /// <summary>A Sign in with Varro request: the code, and the device details Jellyfin keeps with a session.</summary>

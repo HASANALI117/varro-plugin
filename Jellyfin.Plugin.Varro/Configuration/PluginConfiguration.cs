@@ -10,6 +10,12 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>Gets or sets the Varro website that holds the accounts.</summary>
     public string SiteUrl { get; set; } = "http://localhost:4000";
 
+    /// <summary>
+    /// Gets or sets the Varro account this server was linked to by one of its administrators (Dashboard › Varro account).
+    /// Sign in with Varro works only while the website agrees: anyone can link any server Id to their account there.
+    /// </summary>
+    public string OwnerAccountId { get; set; } = string.Empty;
+
     /// <summary>Gets or sets which Jellyfin user belongs to which Varro account. Users are never matched by name.</summary>
     public List<AccountLink> Accounts { get; set; } = new();
 }
