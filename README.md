@@ -51,7 +51,7 @@ Stored in `plugins/configurations/Jellyfin.Plugin.Varro.xml` and editable by adm
 ## Related
 
 - [varro-web](https://github.com/HASANALI117/varro-web): the Jellyfin web client
-- [varro-site](https://github.com/HASANALI117/varro-site): website, accounts and plans
+- [varro-site](https://github.com/HASANALI117/varro-site): the homepage
 
 ---
 
